@@ -1,0 +1,126 @@
+# Сборка мода Walking Fortress (Minecraft 26.3, Fabric) на GitHub Actions.
+# Работает в двух вариантах:
+#   1) в корне репозитория лежит проект (рядом с этим файлом есть build.gradle);
+#   2) в корне репозитория лежит только zip-архив проекта (walking-fortress-fabric-26.3.zip) — он распакуется автоматически.
+# Готовый мод: Actions → выбранный запуск → Artifacts → walking-fortress-mod (внутри JAR).
+name: build
+
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Тег релиза (например v1.0.0). Если указать — JAR появится в разделе Releases (прямая ссылка на скачивание)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Locate project
+        id: proj
+        shell: bash
+        run: |
+          if [ -f build.gradle ]; then
+            dir="."
+          else
+            zip=$(ls -1 *.zip 2>/dev/null | head -n1 || true)
+            if [ -z "$zip" ]; then
+              echo "::error::В корне репозитория нет ни build.gradle, ни zip-архива проекта. Загрузите walking-fortress-fabric-26.3.zip в корень репозитория."
+              exit 1
+            fi
+            echo "Распаковываю $zip"
+            mkdir -p _project
+            unzip -q -o "$zip" -d _project
+            gradlefile=$(find _project -maxdepth 3 -name build.gradle | head -n1)
+            if [ -z "$gradlefile" ]; then
+              echo "::error::В архиве $zip не найден build.gradle"
+              exit 1
+            fi
+            dir=$(dirname "$gradlefile")
+          fi
+          echo "Проект: $dir"
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+
+      - name: Setup JDK 25
+        uses: actions/setup-java@v5
+        with:
+          java-version: '25'
+          distribution: 'microsoft'
+
+      - name: Setup Gradle 9.6.0
+        uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: '9.6.0'
+
+      - name: Versions
+        shell: bash
+        run: |
+          java -version
+          gradle --version
+
+      - name: Build mod
+        shell: bash
+        working-directory: ${{ steps.proj.outputs.dir }}
+        run: gradle build --stacktrace --no-daemon 2>&1 | tee build.log
+
+      - name: Error summary
+        if: failure()
+        shell: bash
+        working-directory: ${{ steps.proj.outputs.dir }}
+        run: |
+          {
+            echo '## Сборка не удалась'
+            echo 'Скопируйте блок ниже целиком и отправьте разработчику:'
+            echo '```'
+            { grep -E -B1 -A4 'error:|FAILED|What went wrong|Could not (resolve|find)|Execution failed|Unsupported|BUILD FAILED' build.log | head -220; } || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Collect JAR
+        if: success()
+        shell: bash
+        env:
+          PROJECT_DIR: ${{ steps.proj.outputs.dir }}
+        run: |
+          mkdir -p dist
+          JAR=$(ls "$PROJECT_DIR"/build/libs/*.jar | grep -v -- '-sources' | head -n1)
+          cp "$JAR" dist/
+          ls -la dist
+
+      - name: Upload mod JAR
+        if: success()
+        uses: actions/upload-artifact@v6
+        with:
+          name: walking-fortress-mod
+          path: dist/*.jar
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: build-log
+          path: ${{ steps.proj.outputs.dir }}/build.log
+          if-no-files-found: ignore
+
+      - name: Publish GitHub Release
+        if: success() && (startsWith(github.ref, 'refs/tags/v') || github.event.inputs.release_tag != '')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          INPUT_TAG: ${{ github.event.inputs.release_tag }}
+        run: |
+          TAG="$INPUT_TAG"
+          if [ -z "$TAG" ]; then TAG="$GITHUB_REF_NAME"; fi
+          gh release create "$TAG" dist/*.jar --target "$GITHUB_SHA" --title "Walking Fortress $TAG" --generate-notes
